@@ -4,7 +4,31 @@ import numpy as np
 import imageio_ffmpeg
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QRectF
-from PyQt6.QtGui import QPainter, QColor, QLinearGradient, QImage
+from PyQt6.QtGui import QPainter, QColor, QLinearGradient, QImage, QPainterPath
+
+
+def _blend_color(c1: QColor, c2: QColor, t: float) -> QColor:
+    t = max(0.0, min(1.0, t))
+    return QColor(
+        int(c1.red() + (c2.red() - c1.red()) * t),
+        int(c1.green() + (c2.green() - c1.green()) * t),
+        int(c1.blue() + (c2.blue() - c1.blue()) * t),
+    )
+
+
+def _add_dots_to_path(path: QPainterPath, px: np.ndarray, py: np.ndarray,
+                      dot_d: float, roundness: float):
+    r = dot_d * 0.5
+    if roundness >= 0.92:
+        for x, y in zip(px, py):
+            path.addEllipse(float(x - r), float(y - r), dot_d, dot_d)
+    elif roundness <= 0.05:
+        for x, y in zip(px, py):
+            path.addRect(float(x - r), float(y - r), dot_d, dot_d)
+    else:
+        cr = r * roundness
+        for x, y in zip(px, py):
+            path.addRoundedRect(float(x - r), float(y - r), dot_d, dot_d, cr, cr)
 
 
 def render_waveform(painter: QPainter, canvas_w: int, canvas_h: int,
@@ -28,6 +52,95 @@ def render_waveform(painter: QPainter, canvas_w: int, canvas_h: int,
     color1 = QColor(params["color1"])
     color2 = QColor(params["color2"])
     mode = params["mode"]
+
+    if wave_type == "lissajous":
+        liss = params.get("_lissajous_data")
+        if not liss or liss.get("activity", 0.0) < 0.015:
+            return
+
+        xs, ys, density = liss["points"]
+        if len(xs) == 0:
+            return
+
+        cx, cy = canvas_w / 2.0, canvas_h / 2.0
+        rx = (params["wave_width"] * 0.42) * scale_min * sensitivity
+        ry = (params["max_height"] * 0.42) * scale_min * sensitivity
+        dot_d = max(1.8, params["bar_thickness"] * 1.0 * scale_min)
+
+        trails = liss.get("trails", [])
+        n_trails = len(trails)
+        if n_trails > 0:
+            trail_base = _blend_color(color2, color1, 0.35)
+            for idx_t, (txs, tys, _tdens) in enumerate(trails):
+                frac = (idx_t + 1) / (n_trails + 1)
+                alpha = int(26 + 62 * (frac ** 1.25))
+                t_col = QColor(trail_base)
+                t_col.setAlpha(alpha)
+                t_path = QPainterPath()
+                _add_dots_to_path(
+                    t_path, cx + txs * rx, cy - tys * ry,
+                    dot_d * (0.72 + 0.14 * frac), roundness
+                )
+                painter.setBrush(t_col)
+                painter.drawPath(t_path)
+
+        px = cx + xs * rx
+        py = cy - ys * ry
+
+        if roundness >= 0.45:
+            bloom_mask = density >= 0.45
+            if np.any(bloom_mask):
+                bloom_col = QColor(color1)
+                bloom_col.setAlpha(34)
+                bloom_path = QPainterPath()
+                _add_dots_to_path(
+                    bloom_path, px[bloom_mask], py[bloom_mask],
+                    dot_d * 1.9, 1.0
+                )
+                painter.setBrush(bloom_col)
+                painter.drawPath(bloom_path)
+
+        if mode == 1:
+            angles = (np.arctan2(xs, ys) % (2.0 * np.pi)) / (2.0 * np.pi)
+            played_mask = angles <= progress
+            unplayed_mask = ~played_mask
+
+            if np.any(unplayed_mask):
+                c_dim = QColor(color2)
+                c_dim.setAlpha(95)
+                p_dim = QPainterPath()
+                _add_dots_to_path(p_dim, px[unplayed_mask], py[unplayed_mask], dot_d * 0.85, roundness)
+                painter.setBrush(c_dim)
+                painter.drawPath(p_dim)
+
+            if np.any(played_mask):
+                c_hi = QColor(color1)
+                c_hi.setAlpha(255)
+                p_hi = QPainterPath()
+                _add_dots_to_path(p_hi, px[played_mask], py[played_mask], dot_d, roundness)
+                painter.setBrush(c_hi)
+                painter.drawPath(p_hi)
+            return
+
+        sparse_mask = density < 0.48
+        dense_mask = ~sparse_mask
+
+        if np.any(sparse_mask):
+            c_sparse = _blend_color(color1, color2, 0.45)
+            c_sparse.setAlpha(185)
+            p_sparse = QPainterPath()
+            _add_dots_to_path(p_sparse, px[sparse_mask], py[sparse_mask], dot_d * 0.84, roundness)
+            painter.setBrush(c_sparse)
+            painter.drawPath(p_sparse)
+
+        if np.any(dense_mask):
+            c_dense = QColor(color1)
+            c_dense.setAlpha(255)
+            p_dense = QPainterPath()
+            _add_dots_to_path(p_dense, px[dense_mask], py[dense_mask], dot_d, roundness)
+            painter.setBrush(c_dense)
+            painter.drawPath(p_dense)
+        return
 
     if wave_type == "circle":
         cx, cy = canvas_w / 2.0, canvas_h / 2.0
@@ -144,7 +257,7 @@ class ExportWorker(QThread):
         self.audio_path = audio_path
         self.output_path = output_path
         self.analyzer = analyzer
-        self.params = params.copy()
+        self.params = {k: v for k, v in params.items() if not k.startswith("_")}
         self.export_w = export_w
         self.export_h = export_h
         self.fps = fps

@@ -1,4 +1,5 @@
 import os
+import time
 import tempfile
 import subprocess
 import numpy as np
@@ -9,6 +10,8 @@ class AudioAnalyzer:
     def __init__(self, sample_rate=44100):
         self.sr = sample_rate
         self.audio_data = None
+        self.audio_left = None
+        self.audio_right = None
         self.duration = 0.0
         self.extracted_wav_path = None
 
@@ -42,7 +45,7 @@ class AudioAnalyzer:
         cmd_pcm = [
             ffmpeg_exe, "-v", "error", "-i", file_path,
             "-vn", "-f", "f32le", "-acodec", "pcm_f32le",
-            "-ac", "1", "-ar", str(self.sr), "-"
+            "-ac", "2", "-ar", str(self.sr), "-"
         ]
         proc = subprocess.run(cmd_pcm, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags)
 
@@ -64,7 +67,18 @@ class AudioAnalyzer:
         else:
             self.extracted_wav_path = file_path
 
-        self.audio_data = np.frombuffer(proc.stdout, dtype=np.float32)
+        raw_stereo = np.frombuffer(proc.stdout, dtype=np.float32)
+        n_pairs = len(raw_stereo) // 2
+        if n_pairs > 0:
+            stereo = raw_stereo[:n_pairs * 2].reshape(n_pairs, 2)
+            self.audio_left = stereo[:, 0].copy()
+            self.audio_right = stereo[:, 1].copy()
+            self.audio_data = (0.5 * (self.audio_left + self.audio_right)).astype(np.float32)
+        else:
+            self.audio_left = raw_stereo.copy()
+            self.audio_right = raw_stereo.copy()
+            self.audio_data = raw_stereo.copy()
+
         self.duration = len(self.audio_data) / self.sr
         self.wave_peak = float(np.percentile(np.abs(self.audio_data), 98) + 1e-5)
 
@@ -125,6 +139,168 @@ class AudioAnalyzer:
         self.prev_top = None
         self.prev_bottom = None
         self.prev_bass_punch = 0.0
+
+    @staticmethod
+    def _hilbert_imag(x: np.ndarray) -> np.ndarray:
+        n = len(x)
+        spec = np.fft.rfft(x)
+        h_spec = np.zeros_like(spec)
+        if n % 2 == 0:
+            h_spec[1:-1] = -1j * spec[1:-1]
+        else:
+            h_spec[1:] = -1j * spec[1:]
+        return np.fft.irfft(h_spec, n=n).astype(np.float32)
+
+    def _extract_lissajous_data(self, time_sec: float, params: dict, reset_smoothing: bool) -> dict:
+        state = params.get("_lissajous_state")
+        if reset_smoothing or not isinstance(state, dict):
+            state = {"trails": [], "gain": 1.0, "activity": 0.0, "last_t": None}
+            params["_lissajous_state"] = state
+
+        num_points = int(np.clip(params["num_bars"] * 8, 80, 1400))
+        mode = params["mode"]
+        smoothing_pct = params["smoothing"] / 100.0
+
+        if self.audio_data is None or len(self.audio_data) == 0:
+            t_anim = time.perf_counter()
+            phi = np.linspace(0.0, 6.0 * np.pi, num_points, dtype=np.float32)
+            wobble = 0.22 * np.sin(t_anim * 0.9)
+            xs = (
+                0.70 * np.cos(phi + t_anim * 0.6)
+                + 0.16 * np.cos(phi * 3.0 - t_anim * 1.4)
+                + 0.08 * np.sin(phi * 5.0 + t_anim * 2.1)
+            ) * (0.85 + wobble)
+            ys = (
+                0.70 * np.sin(phi + t_anim * 0.6 + 0.25 * np.sin(t_anim * 0.7))
+                + 0.16 * np.sin(phi * 3.0 - t_anim * 1.1)
+                + 0.08 * np.cos(phi * 4.0 - t_anim * 1.8)
+            )
+            dx = np.diff(xs, prepend=xs[0])
+            dy = np.diff(ys, prepend=ys[0])
+            speed = np.sqrt(dx ** 2 + dy ** 2)
+            density = (1.0 / (1.0 + speed * 9.0)).astype(np.float32)
+            return {
+                "points": (xs.astype(np.float32), ys.astype(np.float32), density),
+                "trails": [],
+                "activity": 1.0,
+            }
+
+        last_t = state.get("last_t")
+        is_paused = (last_t is not None and abs(time_sec - last_t) < 1e-4)
+        if last_t is not None and abs(time_sec - last_t) > 0.25:
+            state["trails"] = []
+
+        n_crop = 1536 if mode == 2 else 1024
+        n_full = n_crop * 2
+        center_sample = int(time_sec * self.sr)
+        start = center_sample - n_full // 2
+        end = start + n_full
+
+        total_len = len(self.audio_data)
+        left_src = self.audio_left if (self.audio_left is not None and len(self.audio_left) == total_len) else self.audio_data
+        right_src = self.audio_right if (self.audio_right is not None and len(self.audio_right) == total_len) else self.audio_data
+
+        L_win = np.zeros(n_full, dtype=np.float32)
+        R_win = np.zeros(n_full, dtype=np.float32)
+
+        src_start = max(0, start)
+        src_end = min(total_len, end)
+        if src_end > src_start:
+            dst_start = src_start - start
+            dst_end = dst_start + (src_end - src_start)
+            L_win[dst_start:dst_end] = left_src[src_start:src_end]
+            R_win[dst_start:dst_end] = right_src[src_start:src_end]
+
+        L = L_win - float(np.mean(L_win))
+        R = R_win - float(np.mean(R_win))
+
+        M = (L + R) * 0.70710678
+        S = (L - R) * 0.70710678
+        Q = self._hilbert_imag(M)
+
+        c0 = (n_full - n_crop) // 2
+        c1 = c0 + n_crop
+        M_c = M[c0:c1]
+        S_c = S[c0:c1]
+        Q_c = Q[c0:c1]
+
+        rms_m = float(np.sqrt(np.mean(M_c ** 2)) + 1e-7)
+        rms_s = float(np.sqrt(np.mean(S_c ** 2)) + 1e-7)
+        stereo_ratio = float(np.clip(rms_s / rms_m, 0.0, 1.0))
+
+        if mode == 3:
+            x_raw = Q_c
+            y_raw = M_c
+        else:
+            q_weight = float(np.clip(0.86 - 0.48 * stereo_ratio, 0.36, 0.86))
+            s_weight = float(np.clip(0.95 * stereo_ratio, 0.0, 0.95))
+            x_raw = s_weight * S_c + q_weight * Q_c
+            y_raw = M_c
+
+        peak_ref = max(self.wave_peak, 1e-4)
+        local_ref = (rms_m ** 0.55) * (peak_ref ** 0.45)
+        target_gain = 1.0 / max(local_ref * 1.48, 1e-4)
+
+        raw_act = float(np.clip((rms_m / peak_ref - 0.008) / 0.14, 0.0, 1.0))
+        target_act = raw_act ** 0.65
+
+        if reset_smoothing or last_t is None:
+            state["gain"] = target_gain
+            state["activity"] = target_act
+            state["trails"] = []
+        elif not is_paused:
+            g_alpha = 0.75 + 0.20 * smoothing_pct
+            state["gain"] = state["gain"] * g_alpha + target_gain * (1.0 - g_alpha)
+            if target_act > state["activity"]:
+                act_a = 0.12 + 0.18 * smoothing_pct
+            else:
+                act_a = 0.40 + 0.45 * smoothing_pct
+            state["activity"] = state["activity"] * act_a + target_act * (1.0 - act_a)
+
+        gain = float(state["gain"])
+        activity = float(state["activity"])
+
+        x_n = x_raw * gain * activity
+        y_n = y_raw * gain * activity
+        r = np.sqrt(x_n ** 2 + y_n ** 2) + 1e-7
+        r_soft = np.tanh(r * 0.92)
+        scale = r_soft / r
+        x_out = x_n * scale
+        y_out = y_n * scale
+
+        idx = np.linspace(0, n_crop - 1, num_points)
+        xs = np.interp(idx, np.arange(n_crop), x_out).astype(np.float32)
+        ys = np.interp(idx, np.arange(n_crop), y_out).astype(np.float32)
+
+        dx = np.diff(xs, prepend=xs[0])
+        dy = np.diff(ys, prepend=ys[0])
+        speed = np.sqrt(dx ** 2 + dy ** 2)
+        density = (1.0 / (1.0 + speed * 9.0)).astype(np.float32)
+
+        if mode == 2:
+            max_trails = 4 if smoothing_pct >= 0.20 else 2
+        elif smoothing_pct >= 0.45:
+            max_trails = 2
+        elif smoothing_pct >= 0.22:
+            max_trails = 1
+        else:
+            max_trails = 0
+
+        trails_snapshot = list(state["trails"][-max_trails:]) if max_trails > 0 else []
+        if not is_paused:
+            if max_trails > 0:
+                state["trails"].append((xs, ys, density))
+                if len(state["trails"]) > max_trails:
+                    state["trails"] = state["trails"][-max_trails:]
+            else:
+                state["trails"] = []
+            state["last_t"] = time_sec
+
+        return {
+            "points": (xs, ys, density),
+            "trails": trails_snapshot,
+            "activity": activity,
+        }
 
     def get_shape_envelope(self, num_bars: int, preset_idx: int, wave_type: str) -> np.ndarray:
         x = np.linspace(-1.0, 1.0, num_bars)
@@ -266,6 +442,12 @@ class AudioAnalyzer:
         wave_type = params["wave_type"]
         smoothing_pct = params["smoothing"] / 100.0
         preset_idx = params["preset_idx"]
+
+        if wave_type == "lissajous":
+            params["_lissajous_data"] = self._extract_lissajous_data(time_sec, params, reset_smoothing)
+            params["_bass_punch"] = 0.0
+            dummy = np.ones(num_bars, dtype=np.float32) * 0.5
+            return dummy, dummy
 
         shape = self.get_shape_envelope(num_bars, preset_idx, wave_type)
 

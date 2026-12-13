@@ -340,7 +340,7 @@ class TargetColorCard(QPushButton):
 
 
 class ModernPaletteDialog(QDialog):
-    def __init__(self, color1: str, color2: str, parent=None):
+    def __init__(self, color1: str, color2: str, parent=None, single_color_default: bool = False):
         super().__init__(parent)
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -375,7 +375,7 @@ class ModernPaletteDialog(QDialog):
         header.addWidget(btn_close)
         layout.addLayout(header)
 
-        lbl_dual = QLabel("✨ Готовые двойные сочетания (в один клик):")
+        lbl_dual = QLabel("✨ Готовые сочетания (в один клик):")
         lbl_dual.setStyleSheet("font-weight: bold; color: #CFCFE0;")
         layout.addWidget(lbl_dual)
 
@@ -388,14 +388,16 @@ class ModernPaletteDialog(QDialog):
             dual_grid.addWidget(card, idx // 2, idx % 2)
         layout.addLayout(dual_grid)
 
-        lbl_edit = QLabel("Нажмите на слот ниже, чтобы изменить его цвет отдельно:")
+        lbl_edit = QLabel("Нажмите на слот ниже или включите «🔗 Один цвет» для монохромной волны:")
         lbl_edit.setStyleSheet("color: #9A9AA8; font-size: 12px;")
         layout.addWidget(lbl_edit)
 
         target_layout = QHBoxLayout()
         target_layout.setSpacing(12)
-        self.card_t1 = TargetColorCard("1. Основной / Верх")
-        self.card_t2 = TargetColorCard("2. Второй / Бас")
+        label_1 = "1. Цвет точек" if single_color_default else "1. Основной / Верх"
+        label_2 = "2. Шлейф / Вторичный" if single_color_default else "2. Второй / Бас"
+        self.card_t1 = TargetColorCard(label_1)
+        self.card_t2 = TargetColorCard(label_2)
         self.card_t1.clicked.connect(lambda: self.set_target(1))
         self.card_t2.clicked.connect(lambda: self.set_target(2))
         target_layout.addWidget(self.card_t1)
@@ -422,19 +424,27 @@ class ModernPaletteDialog(QDialog):
         layout.addLayout(swatch_grid)
 
         custom_layout = QHBoxLayout()
-        custom_layout.addWidget(QLabel("Плавный спектр оттенка:"))
+        custom_layout.addWidget(QLabel("Оттенок:"))
         self.hue_slider = ScrubSlider(Qt.Orientation.Horizontal)
         self.hue_slider.setRange(0, 359)
         self.hue_slider.valueChanged.connect(self.on_hue_changed)
         custom_layout.addWidget(self.hue_slider, stretch=1)
 
-        custom_layout.addSpacing(10)
-        custom_layout.addWidget(QLabel("HEX-код:"))
+        custom_layout.addSpacing(8)
+        custom_layout.addWidget(QLabel("HEX:"))
         self.hex_input = QLineEdit(self.color1)
-        self.hex_input.setFixedWidth(95)
+        self.hex_input.setFixedWidth(90)
         self.hex_input.setFixedHeight(34)
         self.hex_input.textChanged.connect(self.on_hex_typed)
         custom_layout.addWidget(self.hex_input)
+
+        self.btn_link_single = QPushButton("🔗 Один цвет")
+        self.btn_link_single.setCheckable(True)
+        self.btn_link_single.setChecked(single_color_default and (self.color1 == self.color2))
+        self.btn_link_single.setFixedHeight(34)
+        self.btn_link_single.setToolTip("Синхронизирует оба слота в один цвет (идеально для точечного Лиссажу)")
+        self.btn_link_single.toggled.connect(self.on_link_toggled)
+        custom_layout.addWidget(self.btn_link_single)
         layout.addLayout(custom_layout)
 
         bottom = QHBoxLayout()
@@ -454,6 +464,13 @@ class ModernPaletteDialog(QDialog):
 
         self.update_target_cards()
 
+    def on_link_toggled(self, checked: bool):
+        if checked:
+            active_col = self.color1 if self.active_target == 1 else self.color2
+            self.color1 = active_col
+            self.color2 = active_col
+            self.update_target_cards()
+
     def set_target(self, idx: int):
         self.active_target = idx
         self.hex_input.blockSignals(True)
@@ -464,6 +481,10 @@ class ModernPaletteDialog(QDialog):
     def apply_dual(self, c1: str, c2: str):
         self.color1 = c1.upper()
         self.color2 = c2.upper()
+        if self.color1 != self.color2:
+            self.btn_link_single.blockSignals(True)
+            self.btn_link_single.setChecked(False)
+            self.btn_link_single.blockSignals(False)
         self.hex_input.blockSignals(True)
         self.hex_input.setText(self.color1 if self.active_target == 1 else self.color2)
         self.hex_input.blockSignals(False)
@@ -471,7 +492,10 @@ class ModernPaletteDialog(QDialog):
 
     def apply_single(self, hex_col: str):
         hex_col = hex_col.upper()
-        if self.active_target == 1:
+        if self.btn_link_single.isChecked():
+            self.color1 = hex_col
+            self.color2 = hex_col
+        elif self.active_target == 1:
             self.color1 = hex_col
         else:
             self.color2 = hex_col
@@ -487,19 +511,24 @@ class ModernPaletteDialog(QDialog):
     def on_hex_typed(self, text: str):
         text = text.strip()
         if QColor.isValidColorName(text):
-            if self.active_target == 1:
-                self.color1 = text.upper()
+            val = text.upper()
+            if self.btn_link_single.isChecked():
+                self.color1 = val
+                self.color2 = val
+            elif self.active_target == 1:
+                self.color1 = val
             else:
-                self.color2 = text.upper()
+                self.color2 = val
             self.update_target_cards()
 
     def update_target_cards(self):
+        linked = self.btn_link_single.isChecked()
         self.card_t1.hex_color = self.color1
-        self.card_t1.is_active = (self.active_target == 1)
+        self.card_t1.is_active = linked or (self.active_target == 1)
         self.card_t1.update()
 
         self.card_t2.hex_color = self.color2
-        self.card_t2.is_active = (self.active_target == 2)
+        self.card_t2.is_active = linked or (self.active_target == 2)
         self.card_t2.update()
 
     def mousePressEvent(self, event):
@@ -508,7 +537,7 @@ class ModernPaletteDialog(QDialog):
             event.accept()
 
     def mouseMoveEvent(self, event):
-        if event.buttons() == Qt.MouseButton.LeftButton and not self.drag_pos.isNull():
+        if event.buttons() & Qt.MouseButton.LeftButton and not self.drag_pos.isNull():
             self.move(event.globalPosition().toPoint() - self.drag_pos)
             event.accept()
 
@@ -799,7 +828,8 @@ class WaveStudioWindow(QMainWindow):
         self.combo_type.addItems([
             "Обычная / Компактная (Симметричная)",
             "Двухсторонняя (Вокал сверху / Бас снизу)",
-            "Круговая волна (Активное кольцо 360°)"
+            "Круговая волна (Активное кольцо 360°)",
+            "Точечный Лиссажу (Фазовый осциллограф)"
         ])
         self.combo_type.currentIndexChanged.connect(self.on_wave_type_changed)
         grid.addWidget(self.combo_type, 0, 3)
@@ -807,11 +837,11 @@ class WaveStudioWindow(QMainWindow):
         self.sl_width = self.add_slider(grid, 1, 0, "Длина / Диаметр круга:", 180, 1850, self.params["wave_width"], "wave_width")
         self.sl_height = self.add_slider(grid, 1, 2, "Высота волны (размер):", 50, 950, self.params["max_height"], "max_height")
 
-        self.sl_bars = self.add_slider(grid, 2, 0, "Количество полос:", 5, 160, self.params["num_bars"], "num_bars")
-        self.sl_thick = self.add_slider(grid, 2, 2, "Толщина полос:", 2, 48, self.params["bar_thickness"], "bar_thickness")
+        self.sl_bars = self.add_slider(grid, 2, 0, "Количество полос / точек:", 5, 160, self.params["num_bars"], "num_bars")
+        self.sl_thick = self.add_slider(grid, 2, 2, "Толщина полос / точек:", 2, 48, self.params["bar_thickness"], "bar_thickness")
 
         self.sl_round = self.add_slider(grid, 3, 0, "Скругление углов (%):", 0, 100, self.params["roundness"], "roundness")
-        self.sl_smooth = self.add_slider(grid, 3, 2, "Плавность движения (%):", 10, 92, self.params["smoothing"], "smoothing")
+        self.sl_smooth = self.add_slider(grid, 3, 2, "Плавность / шлейф (%):", 10, 92, self.params["smoothing"], "smoothing")
 
         grid.addWidget(QLabel("Палитра волны:"), 4, 0)
         self.btn_palette = DualPaletteCard("Настроить цвета и градиент", self.params["color1"], self.params["color2"])
@@ -928,14 +958,16 @@ class WaveStudioWindow(QMainWindow):
             self.title_label.setText("〰️  WaveStudio  |  Генератор аудио-волн без фона *")
 
     def on_wave_type_changed(self, idx: int):
-        types = ["linear", "split", "circle"]
-        self.mark_modified("wave_type", types[idx])
+        types = ["linear", "split", "circle", "lissajous"]
+        if 0 <= idx < len(types):
+            self.mark_modified("wave_type", types[idx])
+            self.update_palette_button()
 
     def apply_preset(self, idx: int):
         p = WAVE_PRESETS[idx]
         self.params["preset_idx"] = idx
 
-        type_map = {"linear": 0, "split": 1, "circle": 2}
+        type_map = {"linear": 0, "split": 1, "circle": 2, "lissajous": 3}
         self.combo_type.setCurrentIndex(type_map.get(p["wave_type"], 0))
 
         self.sl_bars.setValue(p["num_bars"])
@@ -943,6 +975,8 @@ class WaveStudioWindow(QMainWindow):
         self.sl_round.setValue(p["roundness"])
         self.sl_width.setValue(p["wave_width"])
         self.sl_height.setValue(p["max_height"])
+        if "smoothing" in p:
+            self.sl_smooth.setValue(p["smoothing"])
 
         if "color1" in p and "color2" in p:
             self.params["color1"] = p["color1"]
@@ -952,7 +986,13 @@ class WaveStudioWindow(QMainWindow):
         self.mark_modified()
 
     def open_palette_dialog(self):
-        dlg = ModernPaletteDialog(self.params["color1"], self.params["color2"], self)
+        is_lissajous = (self.params.get("wave_type") == "lissajous")
+        dlg = ModernPaletteDialog(
+            self.params["color1"],
+            self.params["color2"],
+            self,
+            single_color_default=is_lissajous,
+        )
         if dlg.exec():
             if dlg.color1 != self.params["color1"] or dlg.color2 != self.params["color2"]:
                 self.params["color1"] = dlg.color1
@@ -963,7 +1003,10 @@ class WaveStudioWindow(QMainWindow):
     def update_palette_button(self):
         self.btn_palette.c1 = self.params["color1"]
         self.btn_palette.c2 = self.params["color2"]
-        self.btn_palette.title = f"{self.params['color1']}  •  {self.params['color2']}"
+        if self.params["color1"].upper() == self.params["color2"].upper():
+            self.btn_palette.title = f"{self.params['color1']}  •  Один цвет"
+        else:
+            self.btn_palette.title = f"{self.params['color1']}  •  {self.params['color2']}"
         self.btn_palette.update()
 
     def _extract_valid_dropped_file(self, mime_data) -> str:
@@ -1025,9 +1068,10 @@ class WaveStudioWindow(QMainWindow):
 
     def load_audio_file(self, file_path: str):
         try:
-            self.lbl_track.setText("Извлечение аудио и анализ частот (Бас / Вокал)...")
+            self.lbl_track.setText("Извлечение аудио и анализ частот (Стерео / Бас / Вокал)...")
             self.player.stop()
             self.analyzer.load_audio(file_path)
+            self.params.pop("_lissajous_state", None)
             self.audio_path = file_path
 
             play_source = self.analyzer.extracted_wav_path or file_path
@@ -1125,7 +1169,8 @@ class WaveStudioWindow(QMainWindow):
         if not path:
             return False
 
-        data = {"audio_path": self.audio_path, "params": self.params}
+        clean_params = {k: v for k, v in self.params.items() if not k.startswith("_")}
+        data = {"audio_path": self.audio_path, "params": clean_params}
         try:
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False, indent=2)
@@ -1148,7 +1193,8 @@ class WaveStudioWindow(QMainWindow):
                 data = json.load(f)
 
             self.params.update(data.get("params", {}))
-            type_map = {"linear": 0, "split": 1, "circle": 2}
+            self.params.pop("_lissajous_state", None)
+            type_map = {"linear": 0, "split": 1, "circle": 2, "lissajous": 3}
             self.combo_type.setCurrentIndex(type_map.get(self.params.get("wave_type", "linear"), 0))
             self.combo_mode.setCurrentIndex(self.params.get("mode", 0))
             self.sl_width.setValue(self.params["wave_width"])
@@ -1253,7 +1299,7 @@ class WaveStudioWindow(QMainWindow):
             event.accept()
 
     def mouseMoveEvent(self, event):
-        if event.buttons() == Qt.MouseButton.LeftButton and not self.drag_pos.isNull():
+        if event.buttons() & Qt.MouseButton.LeftButton and not self.drag_pos.isNull():
             self.move(event.globalPosition().toPoint() - self.drag_pos)
             event.accept()
 
