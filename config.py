@@ -1,4 +1,3 @@
-
 DEFAULT_PARAMS = {
     "preset_idx": 1,
     "wave_type": "linear",

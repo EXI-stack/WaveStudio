@@ -1,5 +1,6 @@
 import os
 import time
+import wave
 import tempfile
 import subprocess
 import numpy as np
@@ -7,6 +8,8 @@ import imageio_ffmpeg
 
 
 class AudioAnalyzer:
+    REF_DT = 1.0 / 60.0
+
     def __init__(self, sample_rate=44100):
         self.sr = sample_rate
         self.audio_data = None
@@ -26,9 +29,26 @@ class AudioAnalyzer:
         self.wave_peak = 0.5
         self.bass_ref_peak = 1.0
 
-        self.prev_top = None
-        self.prev_bottom = None
-        self.prev_bass_punch = 0.0
+        self._default_state = self.create_render_state()
+
+    @staticmethod
+    def create_render_state() -> dict:
+        """Создаёт изолированное состояние сглаживания (для превью или отдельного потока экспорта)."""
+        return {
+            "prev_top": None,
+            "prev_bottom": None,
+            "prev_bass_punch": 0.0,
+            "lissajous_state": None,
+        }
+
+    def reset_state(self):
+        self._default_state = self.create_render_state()
+
+    @staticmethod
+    def _scale_alpha(alpha: float, dt_scale: float) -> float:
+        """Пересчитывает коэффициент экспоненциального сглаживания под произвольный FPS (30/60/120+)."""
+        a = float(np.clip(alpha, 1e-6, 1.0 - 1e-6))
+        return float(a ** dt_scale)
 
     def cleanup_temp(self):
         if self.extracted_wav_path and os.path.exists(self.extracted_wav_path):
@@ -53,20 +73,6 @@ class AudioAnalyzer:
             err_msg = proc.stderr.decode("utf-8", errors="ignore").strip()
             raise RuntimeError(f"Не удалось извлечь аудиодорожку из файла.\n{err_msg}")
 
-        self.cleanup_temp()
-        fd, temp_wav = tempfile.mkstemp(prefix="wavestudio_audio_", suffix=".wav")
-        os.close(fd)
-
-        cmd_wav = [
-            ffmpeg_exe, "-y", "-v", "error", "-i", file_path,
-            "-vn", "-acodec", "pcm_s16le", "-ar", str(self.sr), "-ac", "2", temp_wav
-        ]
-        proc_wav = subprocess.run(cmd_wav, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=flags)
-        if proc_wav.returncode == 0 and os.path.exists(temp_wav):
-            self.extracted_wav_path = temp_wav
-        else:
-            self.extracted_wav_path = file_path
-
         raw_stereo = np.frombuffer(proc.stdout, dtype=np.float32)
         n_pairs = len(raw_stereo) // 2
         if n_pairs > 0:
@@ -75,9 +81,33 @@ class AudioAnalyzer:
             self.audio_right = stereo[:, 1].copy()
             self.audio_data = (0.5 * (self.audio_left + self.audio_right)).astype(np.float32)
         else:
+            stereo = None
             self.audio_left = raw_stereo.copy()
             self.audio_right = raw_stereo.copy()
             self.audio_data = raw_stereo.copy()
+
+        # Записываем временный WAV напрямую из уже декодированного PCM (без второго прогона FFmpeg)
+        self.cleanup_temp()
+        if stereo is not None:
+            fd, temp_wav = tempfile.mkstemp(prefix="wavestudio_audio_", suffix=".wav")
+            os.close(fd)
+            try:
+                pcm_s16 = (np.clip(stereo, -1.0, 1.0) * 32767.0).astype("<i2")
+                with wave.open(temp_wav, "wb") as wf:
+                    wf.setnchannels(2)
+                    wf.setsampwidth(2)
+                    wf.setframerate(self.sr)
+                    wf.writeframes(pcm_s16.tobytes())
+                self.extracted_wav_path = temp_wav
+            except OSError:
+                try:
+                    if os.path.exists(temp_wav):
+                        os.remove(temp_wav)
+                except OSError:
+                    pass
+                self.extracted_wav_path = file_path
+        else:
+            self.extracted_wav_path = file_path
 
         self.duration = len(self.audio_data) / self.sr
         self.wave_peak = float(np.percentile(np.abs(self.audio_data), 98) + 1e-5)
@@ -136,9 +166,7 @@ class AudioAnalyzer:
             self.band_peaks = np.ones(self.n_cal_bands, dtype=np.float32)
             self.band_median = np.zeros(self.n_cal_bands, dtype=np.float32)
 
-        self.prev_top = None
-        self.prev_bottom = None
-        self.prev_bass_punch = 0.0
+        self.reset_state()
 
     @staticmethod
     def _hilbert_imag(x: np.ndarray) -> np.ndarray:
@@ -151,15 +179,18 @@ class AudioAnalyzer:
             h_spec[1:] = -1j * spec[1:]
         return np.fft.irfft(h_spec, n=n).astype(np.float32)
 
-    def _extract_lissajous_data(self, time_sec: float, params: dict, reset_smoothing: bool) -> dict:
-        state = params.get("_lissajous_state")
+    def _extract_lissajous_data(self, time_sec: float, params: dict,
+                                reset_smoothing: bool, step_dt: float,
+                                render_state: dict) -> dict:
+        state = render_state.get("lissajous_state")
         if reset_smoothing or not isinstance(state, dict):
             state = {"trails": [], "gain": 1.0, "activity": 0.0, "last_t": None}
-            params["_lissajous_state"] = state
+            render_state["lissajous_state"] = state
 
         num_points = int(np.clip(params["num_bars"] * 8, 80, 1400))
         mode = params["mode"]
         smoothing_pct = params["smoothing"] / 100.0
+        dt_scale = step_dt / self.REF_DT
 
         if self.audio_data is None or len(self.audio_data) == 0:
             t_anim = time.perf_counter()
@@ -186,7 +217,7 @@ class AudioAnalyzer:
             }
 
         last_t = state.get("last_t")
-        is_paused = (last_t is not None and abs(time_sec - last_t) < 1e-4)
+        is_paused = (last_t is not None and abs(time_sec - last_t) < 1e-5)
         if last_t is not None and abs(time_sec - last_t) > 0.25:
             state["trails"] = []
 
@@ -249,12 +280,12 @@ class AudioAnalyzer:
             state["activity"] = target_act
             state["trails"] = []
         elif not is_paused:
-            g_alpha = 0.75 + 0.20 * smoothing_pct
+            g_alpha = self._scale_alpha(0.75 + 0.20 * smoothing_pct, dt_scale)
             state["gain"] = state["gain"] * g_alpha + target_gain * (1.0 - g_alpha)
             if target_act > state["activity"]:
-                act_a = 0.12 + 0.18 * smoothing_pct
+                act_a = self._scale_alpha(0.12 + 0.18 * smoothing_pct, dt_scale)
             else:
-                act_a = 0.40 + 0.45 * smoothing_pct
+                act_a = self._scale_alpha(0.40 + 0.45 * smoothing_pct, dt_scale)
             state["activity"] = state["activity"] * act_a + target_act * (1.0 - act_a)
 
         gain = float(state["gain"])
@@ -278,11 +309,17 @@ class AudioAnalyzer:
         density = (1.0 / (1.0 + speed * 9.0)).astype(np.float32)
 
         if mode == 2:
-            max_trails = 4 if smoothing_pct >= 0.20 else 2
+            base_trails = 4 if smoothing_pct >= 0.20 else 2
         elif smoothing_pct >= 0.45:
-            max_trails = 2
+            base_trails = 2
         elif smoothing_pct >= 0.22:
-            max_trails = 1
+            base_trails = 1
+        else:
+            base_trails = 0
+
+        if base_trails > 0:
+            fps_scale = float(np.clip(self.REF_DT / step_dt, 0.5, 4.0))
+            max_trails = max(1, int(round(base_trails * fps_scale)))
         else:
             max_trails = 0
 
@@ -355,7 +392,14 @@ class AudioAnalyzer:
     def _extract_circle_bars(self, freqs, fft_mag, center_sample: int,
                              bass_punch: float, num_bars: int, time_sec: float) -> np.ndarray:
         norm_bands = self._compute_calibrated_bands(freqs, fft_mag)
-        bands32 = 0.5 * (norm_bands[0::2] + norm_bands[1::2])
+        if len(norm_bands) == 64:
+            bands32 = 0.5 * (norm_bands[0::2] + norm_bands[1::2])
+        else:
+            bands32 = np.interp(
+                np.linspace(0.0, 1.0, 32),
+                np.linspace(0.0, 1.0, max(1, len(norm_bands))),
+                norm_bands
+            ).astype(np.float32)
 
         idx_order = np.array([
             0, 1,   14, 15,  6, 7,   22, 23,
@@ -374,11 +418,13 @@ class AudioAnalyzer:
             np.append(arranged, arranged[0])
         )
 
-        half = num_bars // 2
+        half = max(1, num_bars // 2)
         half_spec = np.interp(np.linspace(0, 1, half), np.linspace(0, 1, 32), arranged_rot)
         spec_circle = np.concatenate([half_spec, half_spec[::-1]])
         if len(spec_circle) < num_bars:
             spec_circle = np.pad(spec_circle, (0, num_bars - len(spec_circle)), mode="wrap")
+        else:
+            spec_circle = spec_circle[:num_bars]
 
         slice_len = 32
         total_slice = num_bars * slice_len
@@ -436,7 +482,14 @@ class AudioAnalyzer:
             return np.concatenate([vals[::-1], vals[1:]])
         return vals
 
-    def get_frame_data(self, time_sec: float, params: dict, reset_smoothing=False):
+    def get_frame_data(self, time_sec: float, params: dict,
+                       reset_smoothing: bool = False,
+                       dt: float = None,
+                       state: dict = None):
+        render_state = state if state is not None else self._default_state
+        step_dt = self.REF_DT if dt is None else float(np.clip(dt, 1e-4, 0.25))
+        dt_scale = step_dt / self.REF_DT
+
         num_bars = params["num_bars"]
         mode = params["mode"]
         wave_type = params["wave_type"]
@@ -444,7 +497,9 @@ class AudioAnalyzer:
         preset_idx = params["preset_idx"]
 
         if wave_type == "lissajous":
-            params["_lissajous_data"] = self._extract_lissajous_data(time_sec, params, reset_smoothing)
+            params["_lissajous_data"] = self._extract_lissajous_data(
+                time_sec, params, reset_smoothing, step_dt, render_state
+            )
             params["_bass_punch"] = 0.0
             dummy = np.ones(num_bars, dtype=np.float32) * 0.5
             return dummy, dummy
@@ -477,21 +532,24 @@ class AudioAnalyzer:
         raw_kick = float(np.max(fft_mag[kick_mask])) if np.any(kick_mask) else 0.0
         bass_punch = float(np.clip((raw_kick / self.bass_ref_peak - 0.15) / 0.85, 0.0, 1.0) ** 1.6)
 
+        prev_bass = float(render_state.get("prev_bass_punch", 0.0))
         if reset_smoothing:
-            self.prev_bass_punch = bass_punch
+            prev_bass = bass_punch
         else:
-            if bass_punch > self.prev_bass_punch:
-                self.prev_bass_punch = self.prev_bass_punch * 0.12 + bass_punch * 0.88
+            if bass_punch > prev_bass:
+                a_kick = self._scale_alpha(0.12, dt_scale)
             else:
-                self.prev_bass_punch = self.prev_bass_punch * 0.72 + bass_punch * 0.28
-        params["_bass_punch"] = float(self.prev_bass_punch)
+                a_kick = self._scale_alpha(0.72, dt_scale)
+            prev_bass = prev_bass * a_kick + bass_punch * (1.0 - a_kick)
+        render_state["prev_bass_punch"] = prev_bass
+        params["_bass_punch"] = prev_bass
 
         rms_now = np.sqrt(np.mean(chunk ** 2)) / max(self.wave_peak * 0.65, 1e-4)
         beat_boost = float(np.clip(rms_now, 0.0, 1.0) ** 1.4)
 
         if wave_type == "circle":
             live_circle = self._extract_circle_bars(
-                freqs, fft_mag, center_sample, self.prev_bass_punch, num_bars, time_sec
+                freqs, fft_mag, center_sample, prev_bass, num_bars, time_sec
             )
             if mode == 1:
                 x_old = np.linspace(0, 1, len(self.track_envelope))
@@ -541,22 +599,26 @@ class AudioAnalyzer:
                 top_bars = np.clip(top_bars * shape, 0.02, 1.0)
                 bot_bars = top_bars
 
-        if reset_smoothing or self.prev_top is None or len(self.prev_top) != num_bars:
-            self.prev_top = top_bars.copy()
-            self.prev_bottom = bot_bars.copy()
+        prev_top = render_state.get("prev_top")
+        prev_bottom = render_state.get("prev_bottom")
+        if reset_smoothing or prev_top is None or len(prev_top) != num_bars:
+            prev_top = top_bars.copy()
+            prev_bottom = bot_bars.copy()
         else:
-            attack = 0.05 + 0.13 * smoothing_pct
-            decay = 0.25 + 0.56 * smoothing_pct
+            attack = self._scale_alpha(0.05 + 0.13 * smoothing_pct, dt_scale)
+            decay = self._scale_alpha(0.25 + 0.56 * smoothing_pct, dt_scale)
 
-            self.prev_top = np.where(
-                top_bars > self.prev_top,
-                self.prev_top * attack + top_bars * (1.0 - attack),
-                self.prev_top * decay + top_bars * (1.0 - decay)
+            prev_top = np.where(
+                top_bars > prev_top,
+                prev_top * attack + top_bars * (1.0 - attack),
+                prev_top * decay + top_bars * (1.0 - decay)
             )
-            self.prev_bottom = np.where(
-                bot_bars > self.prev_bottom,
-                self.prev_bottom * attack + bot_bars * (1.0 - attack),
-                self.prev_bottom * decay + bot_bars * (1.0 - decay)
+            prev_bottom = np.where(
+                bot_bars > prev_bottom,
+                prev_bottom * attack + bot_bars * (1.0 - attack),
+                prev_bottom * decay + bot_bars * (1.0 - decay)
             )
 
-        return self.prev_top, self.prev_bottom
+        render_state["prev_top"] = prev_top
+        render_state["prev_bottom"] = prev_bottom
+        return prev_top, prev_bottom

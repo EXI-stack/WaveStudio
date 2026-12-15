@@ -731,11 +731,11 @@ class WaveStudioWindow(QMainWindow):
         self.title_label = QLabel("〰️  WaveStudio  |  Генератор аудио-волн без фона")
         self.title_label.setObjectName("TitleLabel")
 
-        btn_open_proj = QPushButton("📂 Открыть проект")
-        btn_open_proj.clicked.connect(self.open_project_dialog)
+        self.btn_open_proj = QPushButton("📂 Открыть проект")
+        self.btn_open_proj.clicked.connect(self.open_project_dialog)
 
-        btn_save_proj = QPushButton("💾 Сохранить проект")
-        btn_save_proj.clicked.connect(self.save_project_dialog)
+        self.btn_save_proj = QPushButton("💾 Сохранить проект")
+        self.btn_save_proj.clicked.connect(self.save_project_dialog)
 
         btn_min = QPushButton("—")
         btn_min.setObjectName("WinBtn")
@@ -749,8 +749,8 @@ class WaveStudioWindow(QMainWindow):
 
         title_bar.addWidget(self.title_label)
         title_bar.addStretch()
-        title_bar.addWidget(btn_open_proj)
-        title_bar.addWidget(btn_save_proj)
+        title_bar.addWidget(self.btn_open_proj)
+        title_bar.addWidget(self.btn_save_proj)
         title_bar.addSpacing(8)
         title_bar.addWidget(btn_min)
         title_bar.addWidget(btn_close)
@@ -809,9 +809,9 @@ class WaveStudioWindow(QMainWindow):
         transport_layout.addWidget(self.lbl_time)
         main_layout.addWidget(transport_frame)
 
-        controls_frame = QFrame()
-        controls_frame.setObjectName("CardFrame")
-        grid = QGridLayout(controls_frame)
+        self.controls_frame = QFrame()
+        self.controls_frame.setObjectName("CardFrame")
+        grid = QGridLayout(self.controls_frame)
         grid.setContentsMargins(16, 12, 16, 12)
         grid.setHorizontalSpacing(22)
         grid.setVerticalSpacing(9)
@@ -868,7 +868,7 @@ class WaveStudioWindow(QMainWindow):
         mode_box.addWidget(self.lbl_mode_hint)
         grid.addLayout(mode_box, 4, 3)
 
-        main_layout.addWidget(controls_frame)
+        main_layout.addWidget(self.controls_frame)
 
         export_frame = QFrame()
         export_frame.setObjectName("CardFrame")
@@ -883,7 +883,12 @@ class WaveStudioWindow(QMainWindow):
             "MOV (Apple ProRes 4444)",
             "WEBM (VP9 Alpha — лёгкий вес)"
         ])
-        self.combo_format.setToolTip("Все форматы сохраняют прозрачный фон (альфа-канал)")
+        self.combo_format.setToolTip(
+            "Все форматы сохраняют прозрачный фон (альфа-канал).\n"
+            "• MOV (PNG Alpha / ProRes 4444) — максимальная совместимость с Premiere, CapCut, DaVinci, AE.\n"
+            "• WEBM (VP9 Alpha) — лёгкий вес для веба, OBS и редакторов с поддержкой VP9 Alpha.\n"
+            "  (При декодировании через FFmpeg указывайте -c:v libvpx-vp9 перед -i.)"
+        )
         export_layout.addWidget(self.combo_format, stretch=1)
 
         export_layout.addWidget(QLabel("Разрешение:"))
@@ -898,8 +903,14 @@ class WaveStudioWindow(QMainWindow):
 
         export_layout.addWidget(QLabel("FPS:"))
         self.combo_fps = QComboBox()
-        self.combo_fps.addItems(["60 FPS", "30 FPS"])
-        self.combo_fps.setToolTip("Частота кадров экспортируемого видео")
+        self.combo_fps.addItem("120 FPS", 120)
+        self.combo_fps.addItem("60 FPS", 60)
+        self.combo_fps.addItem("30 FPS", 30)
+        self.combo_fps.setCurrentIndex(1)
+        self.combo_fps.setToolTip(
+            "Частота кадров экспортируемого видео (по умолчанию 60 FPS).\n"
+            "120 FPS — максимально плавное движение (время рендера и размер файла больше)."
+        )
         export_layout.addWidget(self.combo_fps)
 
         export_layout.addWidget(QLabel("Аудио:"))
@@ -926,6 +937,22 @@ class WaveStudioWindow(QMainWindow):
         export_layout.addWidget(self.btn_export)
 
         main_layout.addWidget(export_frame)
+
+    def _is_exporting(self) -> bool:
+        return self.export_worker is not None and self.export_worker.isRunning()
+
+    def _set_export_ui_locked(self, locked: bool):
+        has_audio = bool(self.audio_path)
+        self.btn_load.setEnabled(not locked)
+        self.btn_open_proj.setEnabled(not locked)
+        self.btn_play.setEnabled((not locked) and has_audio)
+        self.btn_rew5.setEnabled((not locked) and has_audio)
+        self.btn_fwd5.setEnabled((not locked) and has_audio)
+        self.controls_frame.setEnabled(not locked)
+        self.combo_format.setEnabled(not locked)
+        self.combo_res.setEnabled(not locked)
+        self.combo_fps.setEnabled(not locked)
+        self.combo_audio.setEnabled(not locked)
 
     def add_slider(self, grid: QGridLayout, row: int, col: int, title: str,
                    min_v: int, max_v: int, init_v: int, param_key: str) -> ScrubSlider:
@@ -1021,6 +1048,9 @@ class WaveStudioWindow(QMainWindow):
         return ""
 
     def dragEnterEvent(self, event):
+        if self._is_exporting():
+            event.ignore()
+            return
         valid_path = self._extract_valid_dropped_file(event.mimeData())
         if valid_path:
             event.acceptProposedAction()
@@ -1030,6 +1060,9 @@ class WaveStudioWindow(QMainWindow):
             event.ignore()
 
     def dragMoveEvent(self, event):
+        if self._is_exporting():
+            event.ignore()
+            return
         valid_path = self._extract_valid_dropped_file(event.mimeData())
         if valid_path:
             event.acceptProposedAction()
@@ -1044,6 +1077,10 @@ class WaveStudioWindow(QMainWindow):
     def dropEvent(self, event):
         self.preview_widget.is_drag_over = False
         self.preview_widget.update()
+
+        if self._is_exporting():
+            event.ignore()
+            return
 
         file_path = self._extract_valid_dropped_file(event.mimeData())
         if not file_path:
@@ -1071,7 +1108,7 @@ class WaveStudioWindow(QMainWindow):
             self.lbl_track.setText("Извлечение аудио и анализ частот (Стерео / Бас / Вокал)...")
             self.player.stop()
             self.analyzer.load_audio(file_path)
-            self.params.pop("_lissajous_state", None)
+            self.params.pop("_lissajous_data", None)
             self.audio_path = file_path
 
             play_source = self.analyzer.extracted_wav_path or file_path
@@ -1113,6 +1150,8 @@ class WaveStudioWindow(QMainWindow):
             self._last_perf_counter = time.perf_counter()
 
     def seek_audio(self, ratio: float):
+        if self._is_exporting():
+            return
         if self.analyzer.duration > 0:
             new_pos = int(ratio * self.analyzer.duration * 1000)
             self.player.setPosition(new_pos)
@@ -1124,6 +1163,7 @@ class WaveStudioWindow(QMainWindow):
         now_perf = time.perf_counter()
         dt = min(0.1, max(0.0, now_perf - self._last_perf_counter))
         self._last_perf_counter = now_perf
+        step_dt = dt if dt > 1e-4 else (1.0 / 60.0)
 
         if self.audio_path and self.analyzer.duration > 0:
             raw_pos_ms = self.player.position()
@@ -1154,12 +1194,12 @@ class WaveStudioWindow(QMainWindow):
                 self.btn_play.is_playing = is_playing
                 self.btn_play.update()
 
-            top_b, bot_b = self.analyzer.get_frame_data(t_sec, self.params)
+            top_b, bot_b = self.analyzer.get_frame_data(t_sec, self.params, dt=step_dt)
             dur = self.analyzer.duration
         else:
             progress = 0.0
             dur = 0.0
-            top_b, bot_b = self.analyzer.get_frame_data(0.0, self.params)
+            top_b, bot_b = self.analyzer.get_frame_data(0.0, self.params, dt=step_dt)
 
         self.preview_widget.update_state(top_b, bot_b, progress, dur, self.params)
 
@@ -1193,7 +1233,15 @@ class WaveStudioWindow(QMainWindow):
                 data = json.load(f)
 
             self.params.update(data.get("params", {}))
-            self.params.pop("_lissajous_state", None)
+            self.params.pop("_lissajous_data", None)
+            self.analyzer.reset_state()
+
+            preset_idx = int(self.params.get("preset_idx", 1))
+            if 0 <= preset_idx < len(WAVE_PRESETS):
+                self.combo_preset.blockSignals(True)
+                self.combo_preset.setCurrentIndex(preset_idx)
+                self.combo_preset.blockSignals(False)
+
             type_map = {"linear": 0, "split": 1, "circle": 2, "lissajous": 3}
             self.combo_type.setCurrentIndex(type_map.get(self.params.get("wave_type", "linear"), 0))
             self.combo_mode.setCurrentIndex(self.params.get("mode", 0))
@@ -1216,6 +1264,21 @@ class WaveStudioWindow(QMainWindow):
             QMessageBox.critical(self, "Ошибка", f"Не удалось открыть проект:\n{e}")
 
     def closeEvent(self, event):
+        if self._is_exporting():
+            msg = QMessageBox(self)
+            msg.setWindowTitle("Идёт рендер видео")
+            msg.setText("Экспорт ещё не завершён.\nОтменить рендер и закрыть программу?")
+            msg.setIcon(QMessageBox.Icon.Warning)
+            btn_stop = msg.addButton("Отменить рендер и выйти", QMessageBox.ButtonRole.DestructiveRole)
+            btn_stay = msg.addButton("Продолжить рендер", QMessageBox.ButtonRole.RejectRole)
+            msg.setStyleSheet(APP_STYLESHEET + "QMessageBox { background-color: #181822; }")
+            msg.exec()
+            if msg.clickedButton() != btn_stop:
+                event.ignore()
+                return
+            self.export_worker.cancel()
+            self.export_worker.wait(5000)
+
         if self.is_modified:
             msg = QMessageBox(self)
             msg.setWindowTitle("Сохранение проекта")
@@ -1238,13 +1301,16 @@ class WaveStudioWindow(QMainWindow):
                 event.ignore()
                 return
 
+        self.timer.stop()
         self.player.stop()
         self.analyzer.cleanup_temp()
         event.accept()
 
     def start_export(self):
-        if self.export_worker and self.export_worker.isRunning():
+        if self._is_exporting():
             self.export_worker.cancel()
+            self.btn_export.setEnabled(False)
+            self.btn_export.setText("Отмена...")
             return
         if not self.audio_path:
             return
@@ -1267,13 +1333,16 @@ class WaveStudioWindow(QMainWindow):
             3: (1080, 1920),
         }
         export_w, export_h = res_map.get(self.combo_res.currentIndex(), (1920, 1080))
-        fps = 60 if self.combo_fps.currentIndex() == 0 else 30
+        fps = int(self.combo_fps.currentData() or 60)
         include_audio = (self.combo_audio.currentIndex() == 0)
+
+        # Останавливаем таймер превью и блокируем UI на время рендера
+        self.timer.stop()
+        self._set_export_ui_locked(True)
 
         self.progress_bar.setVisible(True)
         self.progress_bar.setValue(0)
         self.btn_export.setText("✖ Отменить")
-        self.btn_load.setEnabled(False)
 
         self.export_worker = ExportWorker(
             self.audio_path, out_path, self.analyzer,
@@ -1287,7 +1356,11 @@ class WaveStudioWindow(QMainWindow):
     def on_export_finished(self, success: bool, msg: str):
         self.progress_bar.setVisible(False)
         self.btn_export.setText("🎬 Рендер видео")
-        self.btn_load.setEnabled(True)
+        self.btn_export.setEnabled(bool(self.audio_path))
+        self._set_export_ui_locked(False)
+        self._last_perf_counter = time.perf_counter()
+        self.timer.start()
+
         if success:
             QMessageBox.information(self, "Готово!", f"Прозрачное видео сохранено:\n{msg}")
         else:

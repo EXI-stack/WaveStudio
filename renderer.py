@@ -1,10 +1,11 @@
 import os
+import threading
 import subprocess
 import numpy as np
 import imageio_ffmpeg
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QRectF
-from PyQt6.QtGui import QPainter, QColor, QLinearGradient, QImage, QPainterPath
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QRectF, QPointF
+from PyQt6.QtGui import QPainter, QColor, QLinearGradient, QImage, QPainterPath, QPen, QPolygonF
 
 
 def _blend_color(c1: QColor, c2: QColor, t: float) -> QColor:
@@ -29,6 +30,26 @@ def _add_dots_to_path(path: QPainterPath, px: np.ndarray, py: np.ndarray,
         cr = r * roundness
         for x, y in zip(px, py):
             path.addRoundedRect(float(x - r), float(y - r), dot_d, dot_d, cr, cr)
+
+
+def _draw_dots(painter: QPainter, px: np.ndarray, py: np.ndarray,
+               dot_d: float, roundness: float, color: QColor):
+    if len(px) == 0:
+        return
+    if roundness >= 0.92 or roundness <= 0.05:
+        cap = Qt.PenCapStyle.RoundCap if roundness >= 0.92 else Qt.PenCapStyle.SquareCap
+        pen = QPen(color, dot_d, Qt.PenStyle.SolidLine, cap)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        pts = QPolygonF([QPointF(float(x), float(y)) for x, y in zip(px, py)])
+        painter.drawPoints(pts)
+        painter.setPen(Qt.PenStyle.NoPen)
+    else:
+        path = QPainterPath()
+        _add_dots_to_path(path, px, py, dot_d, roundness)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+        painter.drawPath(path)
 
 
 def render_waveform(painter: QPainter, canvas_w: int, canvas_h: int,
@@ -71,18 +92,17 @@ def render_waveform(painter: QPainter, canvas_w: int, canvas_h: int,
         n_trails = len(trails)
         if n_trails > 0:
             trail_base = _blend_color(color2, color1, 0.35)
+            # При высоких FPS (много слоёв шлейфа) пропорционально снижаем альфу каждого слоя
+            alpha_scale = min(1.0, 2.5 / max(2.5, float(n_trails)))
             for idx_t, (txs, tys, _tdens) in enumerate(trails):
                 frac = (idx_t + 1) / (n_trails + 1)
-                alpha = int(26 + 62 * (frac ** 1.25))
+                alpha = max(10, int((26 + 62 * (frac ** 1.25)) * alpha_scale))
                 t_col = QColor(trail_base)
                 t_col.setAlpha(alpha)
-                t_path = QPainterPath()
-                _add_dots_to_path(
-                    t_path, cx + txs * rx, cy - tys * ry,
-                    dot_d * (0.72 + 0.14 * frac), roundness
+                _draw_dots(
+                    painter, cx + txs * rx, cy - tys * ry,
+                    dot_d * (0.72 + 0.14 * frac), roundness, t_col
                 )
-                painter.setBrush(t_col)
-                painter.drawPath(t_path)
 
         px = cx + xs * rx
         py = cy - ys * ry
@@ -90,15 +110,14 @@ def render_waveform(painter: QPainter, canvas_w: int, canvas_h: int,
         if roundness >= 0.45:
             bloom_mask = density >= 0.45
             if np.any(bloom_mask):
+                bpx = px[bloom_mask]
+                bpy = py[bloom_mask]
+                if len(bpx) > 220:
+                    bpx = bpx[::2]
+                    bpy = bpy[::2]
                 bloom_col = QColor(color1)
-                bloom_col.setAlpha(34)
-                bloom_path = QPainterPath()
-                _add_dots_to_path(
-                    bloom_path, px[bloom_mask], py[bloom_mask],
-                    dot_d * 1.9, 1.0
-                )
-                painter.setBrush(bloom_col)
-                painter.drawPath(bloom_path)
+                bloom_col.setAlpha(20)
+                _draw_dots(painter, bpx, bpy, dot_d * 1.9, 1.0, bloom_col)
 
         if mode == 1:
             angles = (np.arctan2(xs, ys) % (2.0 * np.pi)) / (2.0 * np.pi)
@@ -108,18 +127,12 @@ def render_waveform(painter: QPainter, canvas_w: int, canvas_h: int,
             if np.any(unplayed_mask):
                 c_dim = QColor(color2)
                 c_dim.setAlpha(95)
-                p_dim = QPainterPath()
-                _add_dots_to_path(p_dim, px[unplayed_mask], py[unplayed_mask], dot_d * 0.85, roundness)
-                painter.setBrush(c_dim)
-                painter.drawPath(p_dim)
+                _draw_dots(painter, px[unplayed_mask], py[unplayed_mask], dot_d * 0.85, roundness, c_dim)
 
             if np.any(played_mask):
                 c_hi = QColor(color1)
                 c_hi.setAlpha(255)
-                p_hi = QPainterPath()
-                _add_dots_to_path(p_hi, px[played_mask], py[played_mask], dot_d, roundness)
-                painter.setBrush(c_hi)
-                painter.drawPath(p_hi)
+                _draw_dots(painter, px[played_mask], py[played_mask], dot_d, roundness, c_hi)
             return
 
         sparse_mask = density < 0.48
@@ -128,18 +141,12 @@ def render_waveform(painter: QPainter, canvas_w: int, canvas_h: int,
         if np.any(sparse_mask):
             c_sparse = _blend_color(color1, color2, 0.45)
             c_sparse.setAlpha(185)
-            p_sparse = QPainterPath()
-            _add_dots_to_path(p_sparse, px[sparse_mask], py[sparse_mask], dot_d * 0.84, roundness)
-            painter.setBrush(c_sparse)
-            painter.drawPath(p_sparse)
+            _draw_dots(painter, px[sparse_mask], py[sparse_mask], dot_d * 0.84, roundness, c_sparse)
 
         if np.any(dense_mask):
             c_dense = QColor(color1)
             c_dense.setAlpha(255)
-            p_dense = QPainterPath()
-            _add_dots_to_path(p_dense, px[dense_mask], py[dense_mask], dot_d, roundness)
-            painter.setBrush(c_dense)
-            painter.drawPath(p_dense)
+            _draw_dots(painter, px[dense_mask], py[dense_mask], dot_d, roundness, c_dense)
         return
 
     if wave_type == "circle":
@@ -268,10 +275,23 @@ class ExportWorker(QThread):
     def cancel(self):
         self._is_cancelled = True
 
+    def _remove_partial_output(self):
+        try:
+            if self.output_path and os.path.exists(self.output_path):
+                os.remove(self.output_path)
+        except OSError:
+            pass
+
     def run(self):
+        proc = None
+        stderr_chunks = []
+        stderr_thread = None
+        completed_ok = False
+
         try:
             ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-            total_frames = max(1, int(self.analyzer.duration * self.fps))
+            total_frames = max(1, int(round(self.analyzer.duration * self.fps)))
+            frame_dt = 1.0 / max(1, self.fps)
 
             if self.fmt_idx == 0:
                 v_codec = ["-c:v", "png", "-pix_fmt", "rgba"]
@@ -280,7 +300,10 @@ class ExportWorker(QThread):
                 v_codec = ["-c:v", "prores_ks", "-profile:v", "4444", "-pix_fmt", "yuva444p10le"]
                 a_codec = ["-c:a", "aac", "-b:a", "192k"]
             else:
-                v_codec = ["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-b:v", "4M"]
+                v_codec = [
+                    "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
+                    "-auto-alt-ref", "0", "-row-mt", "1", "-cpu-used", "2", "-b:v", "4M"
+                ]
                 a_codec = ["-c:a", "libopus", "-b:a", "192k"]
 
             audio_src = self.analyzer.extracted_wav_path or self.audio_path
@@ -311,17 +334,42 @@ class ExportWorker(QThread):
                 stderr=subprocess.PIPE, creationflags=flags
             )
 
+            def _drain_stderr(pipe, sink):
+                try:
+                    data = pipe.read()
+                    if data:
+                        sink.append(data)
+                except Exception:
+                    pass
+
+            stderr_thread = threading.Thread(
+                target=_drain_stderr, args=(proc.stderr, stderr_chunks), daemon=True
+            )
+            stderr_thread.start()
+
+            # Изолированное состояние сглаживания — исключает гонку с превью-потоком
+            render_state = self.analyzer.create_render_state()
             image = QImage(self.export_w, self.export_h, QImage.Format.Format_RGBA8888)
 
+            pipe_broken = False
             for frame_idx in range(total_frames):
                 if self._is_cancelled:
                     proc.kill()
+                    proc.wait()
+                    if stderr_thread:
+                        stderr_thread.join(timeout=1.0)
+                    self._remove_partial_output()
                     self.finished_signal.emit(False, "Экспорт отменён пользователем.")
                     return
 
                 t_sec = frame_idx / self.fps
                 progress = t_sec / max(0.01, self.analyzer.duration)
-                top_b, bot_b = self.analyzer.get_frame_data(t_sec, self.params, reset_smoothing=(frame_idx == 0))
+                top_b, bot_b = self.analyzer.get_frame_data(
+                    t_sec, self.params,
+                    reset_smoothing=(frame_idx == 0),
+                    dt=frame_dt,
+                    state=render_state
+                )
 
                 image.fill(Qt.GlobalColor.transparent)
                 painter = QPainter(image)
@@ -330,19 +378,51 @@ class ExportWorker(QThread):
 
                 ptr = image.constBits()
                 ptr.setsize(image.sizeInBytes())
-                proc.stdin.write(bytes(ptr))
+                try:
+                    proc.stdin.write(bytes(ptr))
+                except (BrokenPipeError, OSError):
+                    pipe_broken = True
+                    break
 
                 if frame_idx % 5 == 0 or frame_idx == total_frames - 1:
                     self.progress_changed.emit(int((frame_idx + 1) / total_frames * 100))
 
-            proc.stdin.close()
-            stderr_out = proc.stderr.read().decode("utf-8", errors="ignore")
-            proc.wait()
+            try:
+                if proc.stdin and not proc.stdin.closed:
+                    proc.stdin.close()
+            except OSError:
+                pass
 
-            if proc.returncode != 0:
-                self.finished_signal.emit(False, f"Ошибка FFmpeg:\n{stderr_out}")
+            proc.wait()
+            if stderr_thread:
+                stderr_thread.join(timeout=2.0)
+            stderr_out = b"".join(stderr_chunks).decode("utf-8", errors="ignore").strip()
+
+            if proc.returncode != 0 or pipe_broken:
+                self._remove_partial_output()
+                err_text = stderr_out or f"FFmpeg завершился с кодом {proc.returncode}"
+                self.finished_signal.emit(False, f"Ошибка FFmpeg:\n{err_text}")
             else:
+                completed_ok = True
                 self.finished_signal.emit(True, self.output_path)
 
         except Exception as e:
-            self.finished_signal.emit(False, str(e))
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
+            if stderr_thread:
+                stderr_thread.join(timeout=1.0)
+            self._remove_partial_output()
+            stderr_out = b"".join(stderr_chunks).decode("utf-8", errors="ignore").strip()
+            msg = f"{e}\n{stderr_out}" if stderr_out else str(e)
+            self.finished_signal.emit(False, msg)
+        finally:
+            if proc is not None and not completed_ok and proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
