@@ -6,6 +6,12 @@
 
 ---
 
+### 🎥 Демонстрация работы
+
+https://github.com/user-attachments/assets/42d4aa01-c317-4301-b5e8-6b4d2ce80ed6
+
+---
+
 ### ✨ Основные возможности
 
 * **Прозрачный фон (Alpha-канал):** Экспорт в форматах `.MOV` (PNG Alpha / Apple ProRes 4444 — максимальная совместимость с Premiere Pro, CapCut, DaVinci Resolve, After Effects) и `.WEBM` (VP9 Alpha — лёгкий вес для веба, OBS и поддерживаемых редакторов).
